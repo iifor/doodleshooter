@@ -6,3 +6,12 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8901:80"
+    environment:
+      # Node 中继 (server/relay.js) 与 nginx 同容器运行，经 /relay 转发
+      RELAY_MAX_PLAYERS: "50"
+      RELAY_MAX_ROOMS: "200"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8920/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

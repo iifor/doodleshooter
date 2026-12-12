@@ -211,3 +211,11 @@ canvas#c { position: fixed; inset: 0; width: 100vw; height: 100vh; display: bloc
 .lobbyrow { display: grid; grid-template-columns: 96px 1fr auto auto; gap: 12px; align-items: center; font-size: 19px; padding: 3px 8px; border-bottom: 1.5px solid rgba(26,48,192,.2); }
 .lobbyrow .code { font-size: 22px; letter-spacing: 3px; padding: 0 8px; border-width: 2px; }
 .lobbyrow button { font-size: 18px; padding: 3px 12px; }
+
+/* big lobbies (relay, up to 50): lists flow into columns instead of running off the page */
+.board .rows { display: flex; flex-direction: column; }
+.board .rows.many, .scoreboard.many, .plist.many { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); column-gap: 18px; row-gap: 0; font-size: 17px; max-width: 92vw; }
+.board .rows.many { min-width: min(820px, 90vw); }
+.scoreboard.many { width: min(900px, 92vw); max-height: 60vh; overflow-y: auto; }
+.plist.many { width: min(900px, 92vw); max-height: 40vh; overflow-y: auto; }
+.board .rows.many div, .scoreboard.many div, .plist.many div { padding: 1px 6px; gap: 10px; }

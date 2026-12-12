@@ -1,7 +1,11 @@
-// Peer-to-peer networking over WebRTC, using the public PeerJS signalling service.
-// Nothing runs on a server of ours: the host player's browser is the authority, every other
-// player connects straight to it. That is what lets multiplayer work from a static Vercel deploy.
+// Networking. Two transports behind one interface:
+//  - the relay (server/relay.js), used whenever it answers: one WebSocket per player, the server
+//    fans messages out, so a lobby holds up to 50. The host's browser is still the referee.
+//  - peer-to-peer over WebRTC with the public PeerJS signalling service, the fallback for a static
+//    deploy with no relay: the host player's browser is the authority and forwards everything,
+//    every other player connects straight to it, so it stays capped at ten.
 //
+
 // Lobby codes are just peer ids. A private lobby takes a random 5 letter code; a public lobby
 // claims one of a handful of well-known ids (PUB0..PUB7) so quick play can find it by knocking on
 // every slot at once - a directory with no directory server. A connection only counts once the
@@ -17,15 +21,26 @@ const PEER_OPTS = { debug: 0, config: { iceServers: [{ urls: 'stun:stun.l.google
 const JOIN_TIMEOUT = 14000, QUICK_TIMEOUT = 11000, SIGNAL_TIMEOUT = 12000;
 
 function peerAvailable() { return typeof window !== 'undefined' && typeof window.Peer === 'function'; }
+import { RelayLink, relayURL } from './relay.js';
+const P2P_MAX = 10, RELAY_RETRY_MS = 30000;
 const idFromError = (err) => { const m = /peer\s+(\S+)/.exec(String(err && err.message || '')); return m ? m[1] : null; };
 
 export class Net {
   constructor() {
     this.peer = null; this.conns = new Map(); this.isHost = false; this.id = null; this.code = null; this.hostId = null;
     this.handlers = new Map(); this.connected = false; this.onPeerJoin = null; this.onPeerLeave = null; this.onDisconnect = null;
-    this.maxPlayers = 10; this.accepting = true; this.hostName = ''; this.stats = { sent: 0, recv: 0 }; this.isPublic = false;
+    this.link = null; this.viaRelay = false; this.relayMax = 0; this._relayDownUntil = 0; this._info = { accepting: true, inMatch: false, hostName: '' };
+    this.onHostChange = null; this.stats = { sent: 0, recv: 0 }; this.isPublic = false;
   }
-  get active() { return !!this.peer && this.connected; }
+  get active() { return (!!this.peer || this.viaRelay) && this.connected; }
+  get maxPlayers() { return this.viaRelay ? (this.link && this.link.max) || this.relayMax || P2P_MAX : P2P_MAX; }
+  // how big a lobby can get from here: the relay's cap once it has answered, else peer-to-peer's
+  get capacity() { return this.relayMax || P2P_MAX; }
+  // the referee's lobby state; on the relay it is also what the lobby list shows
+  get accepting() { return this._info.accepting; } set accepting(v) { this._info.accepting = !!v; this._pushInfo(); }
+  get inMatch() { return this._info.inMatch; } set inMatch(v) { this._info.inMatch = !!v; this._pushInfo(); }
+  get hostName() { return this._info.hostName; } set hostName(v) { this._info.hostName = String(v || ''); this._pushInfo(); }
+  _pushInfo() { if (this.viaRelay && this.isHost && this.link) this.link.send({ op: 'info', ...this._info }); }
   get peerIds() { return [...this.conns.keys()]; }
   on(type, fn) { this.handlers.set(type, fn); }
   _emit(type, data, from) { const h = this.handlers.get(type); if (h) h(data, from); }
@@ -59,7 +74,9 @@ export class Net {
 
   // ---- lobby creation / joining ----
   async host({ isPublic = false, code = null } = {}) {
-    this.leave(); this.isHost = true; this.isPublic = isPublic;
+    this.leave();
+    if (!code) { const link = await this._relay(); if (link) return this._relayHost(link, isPublic); }
+    this.isHost = true; this.isPublic = isPublic;
     if (code) { this.code = String(code).toUpperCase(); this.peer = await this._newPeer(PREFIX + this.code); }
     else if (isPublic) {
       for (let slot = 0; slot < PUBLIC_SLOTS; slot++) {
@@ -94,7 +111,7 @@ export class Net {
   // after a host transfer the lobby lives on a generation code; keep trying to open the original code
   // as a second front door so it stays the code people know
   claimAlias(code, tries = 20) {
-    if (!this.isHost || this.alias || this._aliasTimer) return;
+    if (this.viaRelay || !this.isHost || this.alias || this._aliasTimer) return;
     const attempt = async () => {
       this._aliasTimer = null; if (!this.isHost || this.alias) return;
       try { const peer = await this._newPeer(PREFIX + code); if (!this.isHost) { peer.destroy(); return; } this.alias = peer; this.aliasCode = code; peer.on('connection', (conn) => this._incoming(conn)); if (this.onAlias) this.onAlias(code); }
@@ -105,6 +122,9 @@ export class Net {
   async join(code, meta = {}, wantId = null) {
     this.leave(); this.isHost = false; code = String(code || '').trim().toUpperCase();
     if (!code) throw new Error('enter a lobby code');
+    // a relay lobby first; a code the relay does not know may still be a peer-to-peer lobby
+    const link = await this._relay();
+    if (link) { const r = await this._relayJoin(link, { op: 'join', code, meta }); if (r) return r; }
     this.peer = await this._newPeer(null);
     this.id = this.peer.id; this._keepAlive(this.peer);
     // a lobby that changed hosts lives on a generation code; the plain code still finds it
@@ -114,7 +134,10 @@ export class Net {
   }
   // try every public slot at the same time and take the first host that says welcome
   async quickJoin(meta = {}, onStatus = null) {
-    this.leave(); this.isHost = false; this.peer = await this._newPeer(null); this.id = this.peer.id; this._keepAlive(this.peer);
+    this.leave(); this.isHost = false;
+    const link = await this._relay();
+    if (link) { if (onStatus) onStatus('正在寻找开放的大厅…'); const r = await this._relayJoin(link, { op: 'quick', meta }); if (r) return r; throw new Error('no open public lobbies'); }
+    this.peer = await this._newPeer(null); this.id = this.peer.id; this._keepAlive(this.peer);
     if (onStatus) onStatus('正在寻找开放的大厅…');
     const ids = []; for (let i = 0; i < PUBLIC_SLOTS; i++) for (const suf of ['', '-1', '-2', '-3']) ids.push(PREFIX + 'PUB' + i + suf);
     const winner = await new Promise((resolve) => {
@@ -142,6 +165,11 @@ export class Net {
   // a look at every public lobby: who is hosting, how full, whether a match is on. Nothing is joined.
   async listLobbies(meta = {}, onStatus = null) {
     if (this.active) throw new Error('leave the lobby first');
+    const link = await this._relay();
+    if (link) {
+      let res; try { res = await link.request({ op: 'list' }, ['lobbies']); } finally { if (!this.active) { link.close(); if (this.link === link) this.link = null; } }
+      return (res.list || []).map((l) => ({ id: l.code, code: l.code, players: l.players || 0, max: l.max || this.capacity, inMatch: !!l.inMatch, hostName: l.hostName || '', full: !!l.full }));
+    }
     const peer = await this._newPeer(null);
     const ids = []; for (let i = 0; i < PUBLIC_SLOTS; i++) for (const suf of ['', '-1', '-2', '-3']) ids.push(PREFIX + 'PUB' + i + suf);
     const found = await new Promise((resolve) => {
@@ -200,22 +228,69 @@ export class Net {
   }
   leave() {
     // closing our own connections must not look like other people leaving
-    this.leaving = true; clearTimeout(this._aliasTimer); this._aliasTimer = null; if (this.alias) { try { this.alias.destroy(); } catch (e) { /* ignore */ } } this.alias = null; this.aliasCode = null;
+    this.leaving = true; if (this.link) { this.link.send({ op: 'leave' }); this.link.close(); this.link = null; } this.viaRelay = false; clearTimeout(this._aliasTimer); this._aliasTimer = null; if (this.alias) { try { this.alias.destroy(); } catch (e) { /* ignore */ } } this.alias = null; this.aliasCode = null;
     for (const c of this.conns.values()) { try { c.close(); } catch (e) { /* ignore */ } }
     this.conns.clear(); if (this.peer) { try { this.peer.destroy(); } catch (e) { /* ignore */ } }
     this.peer = null; this.connected = false; this.isHost = false; this.id = null; this.code = null; this.hostId = null; this.leaving = false;
+  }
+
+  // ---- relay transport ----
+  // an open relay connection, or null when there is none (then the caller falls back to peer-to-peer)
+  async _relay() {
+    if (this.link && this.link.open) return this.link;
+    if (Date.now() < this._relayDownUntil) return null;
+    const link = new RelayLink(relayURL());
+    try { await link.connect(); } catch (e) { this._relayDownUntil = Date.now() + RELAY_RETRY_MS; return null; }
+    this.link = link; this.relayMax = link.max || this.relayMax; return link;
+  }
+  // ask once at start-up so the menus can say how many players a lobby holds
+  async probeRelay() { if (this.relayMax || this.active) return this.capacity; const link = await this._relay(); if (link && !this.active) { link.close(); this.link = null; } return this.capacity; }
+  _relayAdopt(link, hostId) {
+    this.viaRelay = true; this.connected = true; this.id = link.id; this.hostId = hostId; this.isHost = hostId === link.id;
+    this.conns.clear();
+    link.onGame = (t, d, from) => { this.stats.recv++; this._emit(t, d, from); };
+    link.onControl = (c) => this._relayControl(c);
+    link.onClose = () => { if (this.link !== link || !this.connected) return; this.connected = false; if (this.onDisconnect) this.onDisconnect(); };
+    if (!this.isHost) this.conns.set(hostId, this._stub(hostId));
+  }
+  // stand-ins for PeerJS connections, so code that closes one (kicks, dead links) works on both
+  _stub(pid) { return { peer: pid, open: true, send: (m) => this.sendTo(pid, m.t, m.d), close: () => { if (this.isHost && this.link) this.link.send({ op: 'drop', id: pid }); } }; }
+  async _relayHost(link, isPublic) {
+    const r = await link.request({ op: 'host', public: !!isPublic, meta: { name: this.hostName } }, ['hosted', 'err']);
+    if (r.op === 'err') { this.leave(); throw new Error(r.reason || 'could not open a lobby'); }
+    this.isPublic = !!isPublic; this.code = r.code; this._relayAdopt(link, link.id); this._pushInfo();
+    return this.code;
+  }
+  // null when the relay has no such lobby, so the caller can try peer-to-peer
+  async _relayJoin(link, req) {
+    let r; try { r = await link.request(req, ['joined', 'refused']); } catch (e) { this.leave(); throw e; }
+    if (r.op === 'refused') { if (r.missing) { link.close(); this.link = null; return null; } this.leave(); throw new Error(r.reason || 'the lobby turned you away'); }
+    const w = r.welcome || {}; this._relayAdopt(link, w.hostId); this.isPublic = !!w.isPublic; this.code = w.code; return this.code;
+  }
+  _relayControl(c) {
+    if (c.op === 'peer' && this.isHost) { this.conns.set(c.id, this._stub(c.id)); if (this.onPeerJoin) this.onPeerJoin(c.id, c.meta || {}); }
+    else if (c.op === 'left') this._drop(c.id);
+    else if (c.op === 'host') {
+      // the referee left: the relay has already picked the next one, nobody reconnects
+      const old = this.hostId; this.hostId = c.id; this.isHost = c.id === this.id; this.conns.clear();
+      if (this.isHost) { for (const pid of c.peers || []) if (pid !== this.id) this.conns.set(pid, this._stub(pid)); this._pushInfo(); } else this.conns.set(c.id, this._stub(c.id));
+      if (this.onHostChange) this.onHostChange(c.id, old);
+    } else if (c.op === 'dropped') { this.connected = false; if (this.onDisconnect) this.onDisconnect(); }
   }
 
   // ---- messaging ----
   // host: to everyone; client: to the host (and on to everyone if relay is set)
   send(type, data, relay = false) {
     this.stats.sent++;
+    // on the relay the server does the fanning out: the host's messages and relayed ones go to all
+    if (this.viaRelay) { if (this.link) this.link.send({ op: 'm', t: type, d: data, all: this.isHost || relay }); return; }
     if (this.isHost) { const m = { t: type, d: data, from: this.id }; for (const c of this.conns.values()) if (c.open) c.send(m); }
     else { const c = this.conns.get(this.hostId); if (c && c.open) c.send({ t: type, d: data, relay }); }
   }
   broadcast(type, data) { this.send(type, data, true); }
   sendTo(pid, type, data) {
     this.stats.sent++;
+    if (this.viaRelay) { if (this.link) this.link.send({ op: 'm', t: type, d: data, to: pid }); return; }
     if (this.isHost) { const c = this.conns.get(pid); if (c && c.open) c.send({ t: type, d: data, from: this.id }); }
     else { const c = this.conns.get(this.hostId); if (c && c.open) c.send({ t: type, d: data, to: pid, from: this.id }); }
   }

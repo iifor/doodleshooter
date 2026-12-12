@@ -17,14 +17,31 @@ python3 serve.py 8910
 
 then open http://127.0.0.1:8910. On Vercel (or any static host) just deploy the folder as is.
 
+For big online lobbies (up to 50 players) also run the relay server, which needs only Node 18+:
+
+```bash
+node server/relay.js        # listens on 127.0.0.1:8920; a page on localhost finds it there
+```
+
+`docker compose up --build` runs both: nginx serves the site on 127.0.0.1:8901 and proxies `/relay`
+to the relay in the same container. Relay settings come from the environment: `RELAY_PORT`,
+`RELAY_HOST`, `RELAY_MAX_PLAYERS` (50), `RELAY_MAX_ROOMS` (200), `RELAY_MAX_CLIENTS` (2000).
+`GET /relay/health` reports rooms and players.
+
 ## Modes
 
 - **Solo**: survive the waves. Bosses every fifth wave, checkpoints unlock at wave 5, 10, 15...
-- **Free for all**: up to ten players, first to 20 kills, with a ten minute cap shown on screen that starts once a second player is in. Anyone in the lobby can start. After the death cam a press of any button brings you back with a two second shield; two and a half minutes without input gets you kicked, with a one-click rejoin. Health
+- **Free for all**: up to 50 players with the relay server (ten peer-to-peer), first to 20 kills, with a ten minute cap shown on screen that starts once a second player is in. Anyone in the lobby can start. After the death cam a press of any button brings you back with a two second shield; two and a half minutes without input gets you kicked, with a one-click rejoin. Health
   regenerates after a few seconds out of combat (not while sprinting), so only ammo drops in.
 
-Multiplayer is peer-to-peer over WebRTC (PeerJS), so it works from a static host with no game
-server. Under PLAY ONLINE you can Quick Play (joins an open public lobby, or opens one for you),
+When the relay server answers (`/relay` on the same host, or port 8920 on a local dev page), online
+play goes through it: every player keeps one WebSocket, and the relay batches and fans messages out,
+so the host's upload no longer grows with the lobby. The host's browser is still the referee, and if
+the host leaves the relay hands the job to the longest-present player without anyone reconnecting.
+Local pages use a separate `dev` namespace on the relay, so testing never shows up in live lobbies.
+
+Without the relay, multiplayer falls back to peer-to-peer over WebRTC (PeerJS), so it still works
+from a static host with no game server, for up to ten players. Under PLAY ONLINE you can Quick Play (joins an open public lobby, or opens one for you),
 create a public or private lobby, or join a friend's lobby with their five letter code. People can
 join a match already in progress. The host's browser keeps score; each player runs their own body.
 
